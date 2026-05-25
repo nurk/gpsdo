@@ -115,7 +115,7 @@ void LcdController::drawPageZero() const {
         snprintf(timePart, sizeof(timePart), "--:--:--");
     }
     char dateTimeBuf[21];
-    snprintf(dateTimeBuf, sizeof(dateTimeBuf), "%s %s", datePart, timePart);
+    snprintf(dateTimeBuf, sizeof(dateTimeBuf), "%s %s ", datePart, timePart);
     lcd_.print(dateTimeBuf);
 
     // Row 3: Temperatures (one decimal) and satellite count; show S:- if satellites invalid
