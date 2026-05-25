@@ -14,7 +14,7 @@ LcdController::LcdController(hd44780_I2Cexp& lcd,
 }
 
 void LcdController::update(const int page, const OpMode opMode) {
-    if (millis() > lastUpdateMillis_ + 215 || page != currentPage_) {
+    if (millis() > lastUpdateMillis_ + 400 || page != currentPage_) {
         if (lcdMode_ == ACTION && millis() > actionModeEndMillis_) {
             lcdMode_ = INFO;
         }
@@ -67,10 +67,9 @@ void LcdController::formatDMS(const double value, char* out, const bool isLatitu
 }
 
 void LcdController::drawPageZero() const {
+    // No lcd_.clear() — overwrite in place to avoid flicker
     const float temp     = readTempFn();
     const float ocxoTemp = readOCXOTempFn();
-
-    lcd_.clear();
 
     // Row 0: Latitude in DMS (or placeholder)
     char latBuf[21];
@@ -136,7 +135,7 @@ void LcdController::drawPageZero() const {
 }
 
 void LcdController::drawPageOne(const OpMode opMode) const {
-    lcd_.clear();
+    // No lcd_.clear() — overwrite in place to avoid flicker
     char line[21];
 
     // Row 0: "Dac Volts: " (11) + value (8) + "V" (1) = 20
@@ -173,7 +172,7 @@ void LcdController::drawPageOne(const OpMode opMode) const {
 }
 
 void LcdController::drawPageTwo() const {
-    lcd_.clear();
+    // No lcd_.clear() — overwrite in place to avoid flicker
     char line[21];
 
     // Row 0: "TIC Raw:" (8) + value right-aligned in 12 = 20
@@ -198,7 +197,7 @@ void LcdController::drawPageTwo() const {
 }
 
 void LcdController::drawPageThree() const {
-    lcd_.clear();
+    // No lcd_.clear() — overwrite in place to avoid flicker
     char line[21];
 
     // Row 0: "I Acc:" (6) + value right-aligned in 14 = 20
@@ -223,9 +222,15 @@ void LcdController::drawPageThree() const {
 }
 
 void LcdController::drawActionFeedbackPage() const {
-    lcd_.clear();
+    // No lcd_.clear() — overwrite in place to avoid flicker
+    lcd_.setCursor(0, 0);
+    lcd_.print(F("                    "));
     lcd_.setCursor(0, 1);
     lcd_.print(actionFeedback_);
+    lcd_.setCursor(0, 2);
+    lcd_.print(F("                    "));
+    lcd_.setCursor(0, 3);
+    lcd_.print(F("                    "));
 }
 
 void LcdController::giveActionFeedback(const char* actionFeedback) {
