@@ -187,6 +187,7 @@ void processInputs() {
     buttonA.read();
     buttonB.read();
 
+    encoder.tick();
     const int newEncoderPosition = encoder.getPosition(); // NOLINT(*-narrowing-conversions)
     if (encoderPosition != newEncoderPosition) {
         const int diff = newEncoderPosition - encoderPosition;
