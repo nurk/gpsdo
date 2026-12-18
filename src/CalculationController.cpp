@@ -25,8 +25,8 @@ void CalculationController::calculate(const int32_t localTimerCounter,
 
     timerCounterNormalization(localTimerCounter, lastOverflow);
     ticLinearization(localTicValue);
-    ticPreFilter();
     computeFrequencyError();
+    phaseTracking(opMode);
     piLoop(opMode);
     lockDetection(opMode);
     storeState(opMode);
@@ -46,22 +46,22 @@ void CalculationController::calculate(const int32_t localTimerCounter,
     Serial2.print(state_.ticValueCorrectionOffset);
     Serial2.print(F(", TIC Corrected Net Value: "));
     Serial2.print(state_.ticCorrectedNetValue);
-    Serial2.print(F(", TIC Corrected Net Value Filtered: "));
-    Serial2.print(state_.ticCorrectedNetValueFiltered);
-    Serial2.print(F(", TIC Frequency Error: "));
-    Serial2.print(state_.ticFrequencyError);
     Serial2.print(F(", TIC delta: "));
     Serial2.print(state_.ticDelta, 4);
+    Serial2.print(F(", TIC Delta Unwrapped: "));
+    Serial2.print(state_.ticDeltaUnwrapped, 2);
+    Serial2.print(F(", TIC Delta Smoothed: "));
+    Serial2.print(state_.ticDeltaSmoothed, 2);
+    Serial2.print(F(", TIC Phase Unwrapped: "));
+    Serial2.print(state_.ticPhaseUnwrapped, 2);
+    Serial2.print(F(", FLL: "));
+    Serial2.print(state_.fllActive ? 1 : 0);
     Serial2.print(F(", I Accumulator: "));
     Serial2.print(state_.iAccumulator, 4);
     Serial2.print(F(", I Remainder: "));
     Serial2.print(state_.iRemainder, 4);
     Serial2.print(F(", P term: "));
     Serial2.print(state_.pTerm, 4);
-    Serial2.print(F(", Coarse Trim: "));
-    Serial2.print(state_.lastCoarseTrim, 4);
-    Serial2.print(F(", Coarse Error Accumulator: "));
-    Serial2.print(state_.coarseErrorAccumulator, 4);
     Serial2.print(F(", PPS Lock count: "));
     Serial2.print(state_.ppsLockCount);
     Serial2.print(F(", DAC Voltage: "));
@@ -148,203 +148,157 @@ void CalculationController::ticLinearization(const int32_t localTicValue) {
     // the expectation is that ticCorrectedNetValue is now centred on zero at ticOffset, so the PI loop can treat it as a signed error value.
 }
 
-void CalculationController::ticPreFilter() {
-    if (!state_.ticFilterSeeded) {
-        state_.ticCorrectedNetValueFiltered = state_.ticCorrectedNetValue;
-        state_.ticFilterSeeded              = true;
-        return;
-    }
-
-    // EMA (Exponential Moving Average): filtered += (raw - filtered) / filterConst
-    // A natural lock detector follows: once abs(filtered) stays below a
-    // threshold for N * filterConst consecutive seconds, the loop is locked.
-    state_.ticCorrectedNetValueFiltered +=
-        (state_.ticCorrectedNetValue - state_.ticCorrectedNetValueFiltered) / static_cast<double>(state_.
-            ticFilterConst);
+void CalculationController::computeFrequencyError() {
+    // Rate of change of the fine (TIC) phase error component (still contains wraps;
+    // phaseTracking() removes them).
+    state_.ticDelta = state_.ticCorrectedNetValue - (state_.ticValueCorrectionOld - state_.ticValueCorrectionOffset);
 }
 
-void CalculationController::computeFrequencyError() {
-    // Rate of change of the fine (TIC) phase error component.
-    // Uses the offset-subtracted value so the zero point is consistent with
-    // ticCorrectedNetValue and ticCorrectedNetValueFiltered.
-    state_.ticDelta = state_.ticCorrectedNetValue - (state_.ticValueCorrectionOld - state_.ticValueCorrectionOffset);
+void CalculationController::phaseTracking(const OpMode mode) {
+    // Coarse frequency estimate from the TCA0 counter: unambiguous but noisy
+    // (interrupt-latency jitter), so EMA-filtered. Glitch ticks are ignored.
+    // NOTE: explicit comparison rather than abs() — Arduino abs() is 16-bit on AVR.
+    if (state_.timerCounterError >= -COARSE_ERROR_SANITY_LIMIT &&
+        state_.timerCounterError <= COARSE_ERROR_SANITY_LIMIT) {
+        const auto tce = static_cast<double>(state_.timerCounterError);
+        if (!state_.timerCounterErrorFilterSeeded) {
+            state_.timerCounterErrorFiltered     = tce;
+            state_.timerCounterErrorFilterSeeded = true;
+        } else {
+            state_.timerCounterErrorFiltered +=
+                (tce - state_.timerCounterErrorFiltered) / static_cast<double>(state_.ticFilterConst);
+        }
+    }
 
-    // timerCounterError is the coarse frequency error: how many 5 MHz counter ticks
-    // (each = 200 ns) the OCXO gained or lost this second vs the GPS PPS.
-    // Converting to the same units as ticDelta (linearised TIC counts ≈ ns):
-    //   timerCounterError × 200 ns/count
-    // This term captures frequency offsets that cause complete TIC wrap-arounds and
-    // that ticDelta alone cannot see cleanly on every tick.
-    state_.ticFrequencyError = state_.ticDelta + static_cast<double>(state_.timerCounterError) * 200.0;
+    // ticDelta is only known modulo one sawtooth span. Choose the span multiple that
+    // lies closest to the coarse estimate — this removes wraps and also resolves
+    // frequency errors larger than half a span per second (which alias in the TIC).
+    const double coarseDelta = state_.timerCounterErrorFiltered * TIC_COUNTS_PER_TIMER_COUNT;
+    const double spanCount   = floor((state_.ticDelta - coarseDelta) / TIC_WRAP_SPAN + 0.5);
+    state_.ticDeltaUnwrapped = state_.ticDelta - spanCount * TIC_WRAP_SPAN;
+    state_.ticWrapped        = spanCount != 0.0;
+
+    // Short moving average of the unwrapped slope (FLL input / P-term in FLL mode).
+    state_.ticDeltaHistory[state_.ticDeltaHistoryIndex] = state_.ticDeltaUnwrapped;
+    state_.ticDeltaHistoryIndex = static_cast<uint8_t>(
+        (state_.ticDeltaHistoryIndex + 1U) % PTERM_SMOOTHING_SAMPLES);
+    if (state_.ticDeltaHistoryCount < PTERM_SMOOTHING_SAMPLES) {
+        state_.ticDeltaHistoryCount++;
+    }
+    double ticDeltaSum = 0.0;
+    for (uint8_t i = 0; i < state_.ticDeltaHistoryCount; ++i) {
+        ticDeltaSum += state_.ticDeltaHistory[i];
+    }
+    state_.ticDeltaSmoothed = ticDeltaSum / static_cast<double>(state_.ticDeltaHistoryCount);
+
+    // Continuous phase for the PLL. While not phase-tracking, follow the wrapped
+    // value so the PLL starts from the current in-range phase on hand-over.
+    if (mode != RUN || state_.fllActive) {
+        state_.ticPhaseUnwrapped = state_.ticCorrectedNetValue;
+    } else {
+        state_.ticPhaseUnwrapped += state_.ticDeltaUnwrapped;
+    }
+
+    if (mode != RUN) {
+        state_.fllActive      = true;
+        state_.fllSettleCount = 0;
+    }
+}
+
+static double clampPTerm(const double pTerm) {
+    if (pTerm > PTERM_MAX_COUNTS) return PTERM_MAX_COUNTS;
+    if (pTerm < -PTERM_MAX_COUNTS) return -PTERM_MAX_COUNTS;
+    return pTerm;
+}
+
+void CalculationController::bumplessTransfer(const double oldPTerm, const double newPTerm) {
+    // Move the difference between the outgoing and incoming P-terms into the
+    // integrator so the DAC output does not jump when switching FLL <-> PLL.
+    state_.iAccumulator += oldPTerm - newPTerm;
+    if (state_.iAccumulator < static_cast<double>(state_.dacMinValue))
+        state_.iAccumulator = static_cast<double>(state_.dacMinValue);
+    if (state_.iAccumulator > static_cast<double>(state_.dacMaxValue))
+        state_.iAccumulator = static_cast<double>(state_.dacMaxValue);
+    state_.iRemainder = 0.0;
 }
 
 void CalculationController::piLoop(const OpMode mode) {
     // Only run the control loop in RUN mode.
     if (mode != RUN) {
+        state_.pTerm = 0.0;
         return;
     }
 
-    // --- P-term ---
-    // Proportional to the rate of change of the fine TIC phase error (ticDelta).
-    //
-    // TIC wrap suppression: when the TIC sawtooth wraps (PPS edge crosses an OCXO
-    // cycle boundary), ticDelta jumps by ~700–800 counts in the wrong direction —
-    // a large negative spike when the OCXO is slow (wrap from high back to low) and
-    // a large positive spike when fast (wrap from low back to high).  Both are the
-    // opposite of what the P-term should do for the prevailing frequency error, so
-    // they would kick the DAC the wrong way for one tick.
-    // Detect wraps by |ticDelta| > TIC_WRAP_THRESHOLD and zero the P-term entirely
-    // for that tick.  The I-term continues uninterrupted; the missing P-term for one
-    // tick is inconsequential.
-    //
-    // On non-wrap ticks, clamp to ±PTERM_MAX_COUNTS as a safety net.
-    double pTerm = 0.0;
-    if (fabs(state_.ticDelta) <= TIC_WRAP_THRESHOLD) {
-        pTerm = state_.ticDelta * state_.gain;
-        if (pTerm > PTERM_MAX_COUNTS) pTerm = PTERM_MAX_COUNTS;
-        if (pTerm < -PTERM_MAX_COUNTS) pTerm = -PTERM_MAX_COUNTS;
+    // Two modes:
+    //  FLL (pull-in): P = gain × smoothed slope; integrator integrates the slope.
+    //      Needs no phase information, so TIC wraps cannot blind it.
+    //  PLL (tracking): PI on the unwrapped phase.
+    //      P = gain·damping/timeConst·φ,  I += gain/timeConst²·φ
+    //      → natural period ≈ timeConst, damping ratio ≈ damping/2 (when gain ≈ 1/EFC
+    //      sensitivity). A phase-proportional term is required for a damped loop.
+    const double timeConst = static_cast<double>(state_.timeConst);
+    const double fllPTerm  = clampPTerm(state_.ticDeltaSmoothed * state_.gain);
+    const double pllPTerm  = clampPTerm(state_.ticPhaseUnwrapped * state_.gain * state_.damping / timeConst);
+
+    bool integrate = true;
+    double iInput  = 0.0;
+
+    if (state_.fllActive) {
+        const bool settled = !state_.ticWrapped && fabs(state_.ticDeltaSmoothed) < FLL_EXIT_SLOPE;
+        state_.fllSettleCount = settled ? state_.fllSettleCount + 1 : 0;
+
+        if (state_.fllSettleCount >= state_.ticFilterConst) {
+            state_.fllActive      = false;
+            state_.fllSettleCount = 0;
+            bumplessTransfer(fllPTerm, pllPTerm);
+            state_.pTerm = pllPTerm;
+            integrate    = false;
+        } else {
+            state_.pTerm = fllPTerm;
+            iInput       = state_.ticDeltaSmoothed * state_.gain / FLL_TIME_CONST;
+        }
+    } else if (fabs(state_.ticPhaseUnwrapped) > PHASE_UNWRAP_LIMIT ||
+               fabs(state_.ticDeltaSmoothed) > FLL_ENTER_SLOPE) {
+        // Phase slipped too far or frequency jumped — fall back to FLL pull-in.
+        state_.fllActive      = true;
+        state_.fllSettleCount = 0;
+        bumplessTransfer(pllPTerm, fllPTerm);
+        state_.pTerm = fllPTerm;
+        integrate    = false;
+    } else {
+        state_.pTerm = pllPTerm;
+        iInput       = state_.ticPhaseUnwrapped * state_.gain / (timeConst * timeConst);
     }
-    // pTerm stays 0.0 on wrap ticks.
-    state_.pTerm = pTerm;
 
     // --- I-term (one step) ---
-    // Integrates the filtered phase error toward zero over time.
-    // Dividing by damping * timeConst makes the integrator slow and stable.
-    // The remainder from the previous tick is added back to avoid truncation drift.
-    //
-    // I-term suppression: when the coarse trim has just fired a rail-recovery trim,
-    // suppress the I-term for coarseTrimPeriod ticks so the coarse trim has a full
-    // period to work uncontested before the I-term can drain the recovery back to the rail.
-    if (state_.iTermSuppressCount > 0) {
-        state_.iTermSuppressCount--;
-        // Keep iRemainder zeroed during suppression so there is no accumulated
-        // carry that would produce a large burst when suppression ends.
-        state_.iRemainder = 0.0;
-    } else {
-        // --- Overshoot guard (conditional integration) ---
-        // During a long pull-in the EMA filter builds up sustained history in one
-        // direction.  After the OCXO crosses the true on-frequency EFC setpoint the
-        // raw phase (ticCorrectedNetValue) changes sign every ~8 ticks as the TIC
-        // sawtooth oscillates — that is normal behaviour, NOT an overshoot signal.
-        // Using a single raw-vs-filtered sign comparison incorrectly freezes the
-        // integrator on every ramp half-cycle (proven broken in run3 of 2026-04-10).
-        //
-        // The correct overshoot indicator uses TWO consecutive raw samples:
-        //   If both the current AND the previous raw phase value are on the opposite
-        //   side of zero from the filtered value, the loop has genuinely crossed and
-        //   held the setpoint for at least 2 ticks — not just a momentary sawtooth
-        //   crossing.  Freeze the integrator until raw and filtered agree again.
-        //
-        // A TIC sawtooth half-cycle at 200 ppb drift lasts ~4 ticks (ramp from 0 to
-        // 488 counts at 100 counts/tick).  Two consecutive ticks on the wrong side
-        // will occasionally catch a sawtooth crossing, but this is a harmless 1-tick
-        // freeze compared to the many seconds of overshoot it prevents.
-        //
-        // During normal locked operation |filtered| < 50 counts and the raw signal
-        // oscillates around zero with it, so this guard virtually never fires.
-        const double prevNetValue   = state_.ticValueCorrectionOld - state_.ticValueCorrectionOffset;
-        const bool filteredNeg      = state_.ticCorrectedNetValueFiltered < 0.0;
-        const bool filteredPos      = state_.ticCorrectedNetValueFiltered > 0.0;
-        const bool currRawOppFilter = (filteredNeg && state_.ticCorrectedNetValue > 0.0) ||
-                                      (filteredPos && state_.ticCorrectedNetValue < 0.0);
-        const bool prevRawOppFilter = (filteredNeg && prevNetValue > 0.0) ||
-                                      (filteredPos && prevNetValue < 0.0);
-        const bool overshootDetected = currRawOppFilter && prevRawOppFilter;
-
-        const double iStep      = (state_.ticCorrectedNetValueFiltered * state_.gain
-                / static_cast<double>(state_.damping)
-                / static_cast<double>(state_.timeConst))
-            + state_.iRemainder;
+    // Fractional remainder is carried forward to avoid truncation drift.
+    if (integrate) {
+        const double iStep      = iInput + state_.iRemainder;
         const double iStepFloor = floor(iStep);
 
-        if (overshootDetected) {
-            // Both consecutive raw samples are opposite to the filter — genuine
-            // setpoint crossing.  Freeze integrator; drain remainder.
+        // --- Anti-windup: do not apply an I-step that pushes deeper into a rail ---
+        const bool atMin = state_.iAccumulator <= static_cast<double>(state_.dacMinValue);
+        const bool atMax = state_.iAccumulator >= static_cast<double>(state_.dacMaxValue);
+
+        if ((atMin && iStepFloor < 0.0) || (atMax && iStepFloor > 0.0)) {
             state_.iRemainder = 0.0;
         } else {
-            // --- Anti-windup: do not apply an I-step that pushes deeper into a rail ---
-            const bool atMin             = state_.iAccumulator <= static_cast<double>(state_.dacMinValue);
-            const bool atMax             = state_.iAccumulator >= static_cast<double>(state_.dacMaxValue);
-            const bool stepDrivesIntoMin = iStepFloor < 0.0;
-            const bool stepDrivesIntoMax = iStepFloor > 0.0;
+            state_.iRemainder   = iStep - iStepFloor;
+            state_.iAccumulator += iStepFloor;
 
-            if ((atMin && stepDrivesIntoMin) || (atMax && stepDrivesIntoMax)) {
-                // Step would push further into the rail — discard it.
-                state_.iRemainder = 0.0;
-            } else {
-                state_.iRemainder   = iStep - iStepFloor;
-                state_.iAccumulator += iStepFloor;
-
-                // --- Clamp accumulator to DAC range ---
-                if (state_.iAccumulator < static_cast<double>(state_.dacMinValue)) {
-                    state_.iAccumulator = static_cast<double>(state_.dacMinValue);
-                    state_.iRemainder   = 0.0;
-                }
-                if (state_.iAccumulator > static_cast<double>(state_.dacMaxValue)) {
-                    state_.iAccumulator = static_cast<double>(state_.dacMaxValue);
-                    state_.iRemainder   = 0.0;
-                }
-            }
-        }
-    }
-
-    // --- Coarse frequency trim ---
-    // The fine TIC loop nulls the phase error (ticCorrectedNetValueFiltered → 0)
-    // but cannot correct a residual frequency offset that causes the TIC sawtooth
-    // to keep wrapping. timerCounterError captures this: each count = 200 ns of
-    // frequency offset per second. A persistent non-zero mean (e.g. −0.78 in run9)
-    // means the OCXO is consistently fast/slow by a sub-200 ns amount that the fine
-    // loop has nulled in phase but not in frequency.
-    //
-    // This outer loop accumulates timerCounterError every tick and every
-    // coarseTrimPeriod seconds applies a small trim to iAccumulator proportional
-    // to the accumulated sum. The gain is deliberately tiny — this is a very slow
-    // correction that must not fight the fine I-term.
-    //
-    // Anti-windup: same rail checks as the fine I-term apply.
-    // Guard: only accumulate timerCounterError values within a plausible range.
-    // A glitch tick (e.g. spurious overflow interrupt) can produce |error| >> 5;
-    // accumulated over the period and multiplied by coarseTrimGain it would drive
-    // iAccumulator to a rail 64 s later.  Discard anything beyond the sanity limit.
-    // NOTE: use explicit comparison rather than abs() — the Arduino abs() macro
-    // operates on int (16-bit on AVR) and is unsafe for int32_t values.
-    if (state_.timerCounterError >= -COARSE_ERROR_SANITY_LIMIT &&
-        state_.timerCounterError <= COARSE_ERROR_SANITY_LIMIT) {
-        state_.coarseErrorAccumulator += static_cast<double>(state_.timerCounterError);
-    }
-    state_.lastCoarseTrim = 0.0;
-
-    if (state_.time % state_.coarseTrimPeriod == 0) {
-        const double coarseTrim       = state_.coarseErrorAccumulator * state_.coarseTrimGain;
-        state_.coarseErrorAccumulator = 0.0;
-
-        const bool coarseAtMin     = state_.iAccumulator <= static_cast<double>(state_.dacMinValue);
-        const bool coarseAtMax     = state_.iAccumulator >= static_cast<double>(state_.dacMaxValue);
-        const bool coarseDrivesMin = coarseTrim < 0.0;
-        const bool coarseDrivesMax = coarseTrim > 0.0;
-        const bool trimAway        = (coarseAtMin && coarseDrivesMax) || (coarseAtMax && coarseDrivesMin);
-
-        if (!((coarseAtMin && coarseDrivesMin) || (coarseAtMax && coarseDrivesMax))) {
-            state_.iAccumulator += coarseTrim;
-            if (state_.iAccumulator < static_cast<double>(state_.dacMinValue))
+            if (state_.iAccumulator < static_cast<double>(state_.dacMinValue)) {
                 state_.iAccumulator = static_cast<double>(state_.dacMinValue);
-            if (state_.iAccumulator > static_cast<double>(state_.dacMaxValue))
+                state_.iRemainder   = 0.0;
+            }
+            if (state_.iAccumulator > static_cast<double>(state_.dacMaxValue)) {
                 state_.iAccumulator = static_cast<double>(state_.dacMaxValue);
-
-            // If this trim pulled the accumulator off a rail, suppress the I-term
-            // for one full coarseTrimPeriod so the trim has time to work before
-            // the I-term can drain it back to the rail.
-            if (trimAway) {
-                state_.iTermSuppressCount = state_.coarseTrimPeriod;
-                state_.iRemainder         = 0.0;
+                state_.iRemainder   = 0.0;
             }
         }
-
-        state_.lastCoarseTrim = coarseTrim;
     }
 
     // --- Combine: integrator bias + proportional correction ---
-    const double dacOutput = state_.iAccumulator + pTerm;
+    const double dacOutput = state_.iAccumulator + state_.pTerm;
 
     // --- Clamp to DAC limits and write ---
     const auto dacClamped = static_cast<uint16_t>(
@@ -360,44 +314,29 @@ void CalculationController::piLoop(const OpMode mode) {
 }
 
 void CalculationController::lockDetection(const OpMode mode) {
-    // Lock is only meaningful while the PI loop is running.
-    if (mode != RUN) {
+    // Lock is only meaningful while the PLL is tracking phase. The EMA-filtered
+    // wrapped phase must not be used: it averages a wrapping sawtooth to ~0 and
+    // falsely reported lock in 2026-12-18 run1/run2.
+    if (mode != RUN || state_.fllActive) {
         state_.ppsLocked    = false;
         state_.ppsLockCount = 0;
         return;
     }
 
-    const double absFiltered = fabs(state_.ticCorrectedNetValueFiltered);
+    const double absPhase = fabs(state_.ticPhaseUnwrapped);
 
     if (state_.ppsLocked) {
-        // Already locked — unlock immediately if the filtered error exceeds the unlock threshold.
-        if (absFiltered > UNLOCK_THRESHOLD) {
+        if (absPhase > UNLOCK_THRESHOLD) {
             state_.ppsLocked    = false;
             state_.ppsLockCount = 0;
         }
-    } else {
-        // Not yet locked — the filtered phase error must stay within ±LOCK_THRESHOLD
-        // for ticFilterConst consecutive seconds to declare lock.
-        //
-        // Rationale for ticFilterConst (not 2×):
-        // With a persistent TIC sawtooth (period ~42 ticks, filterConst=16), the filtered
-        // value stays below LOCK_THRESHOLD for only ~25 ticks per cycle (the trough).
-        // Requiring 2×ticFilterConst (32 consecutive) is structurally impossible — the next
-        // sawtooth peak always arrives within 31 ticks and resets the counter.
-        // ticFilterConst (16) consecutive ticks is achievable in every trough once converged
-        // and spans exactly one full EMA time constant — sufficient evidence of settlement.
-        const bool phaseOk = absFiltered < LOCK_THRESHOLD;
-
-        if (phaseOk) {
-            state_.ppsLockCount++;
-
-            if (state_.ppsLockCount >= state_.ticFilterConst) {
-                state_.ppsLocked = true;
-            }
-        } else {
-            // Any excursion outside either threshold resets the counter.
-            state_.ppsLockCount = 0;
+    } else if (absPhase < LOCK_THRESHOLD) {
+        state_.ppsLockCount++;
+        if (state_.ppsLockCount >= state_.ticFilterConst) {
+            state_.ppsLocked = true;
         }
+    } else {
+        state_.ppsLockCount = 0;
     }
 }
 

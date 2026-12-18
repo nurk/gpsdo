@@ -91,7 +91,8 @@ while i < len(lines):
         records.append({
             "t": t_val,
             "mode": mode,
-            "filtered": float(d.get("TIC Corrected Net Value Filtered", 0)),
+            # Newer firmware logs the unwrapped phase instead of the EMA-filtered phase.
+            "filtered": float(d.get("TIC Phase Unwrapped", d.get("TIC Corrected Net Value Filtered", 0))),
             "raw": float(d.get("TIC Corrected Net Value", 0)),
             "acc": float(d.get("I Accumulator", 0)),
             "dac": int(d.get("DAC Value", 0)),

@@ -14,6 +14,7 @@ constexpr uint16_t DAC_MAX_VALUE       = 65535;
 constexpr float DAC_VREF               = 5.0f; // REF5050 voltage reference for the DAC (V)
 constexpr float ADC_VREF               = 1.1f; // ATmega4808 internal reference for the TIC ADC (V)
 constexpr uint16_t WARMUP_TIME_DEFAULT = 600; // seconds
+constexpr uint8_t PTERM_SMOOTHING_SAMPLES = 4;
 
 // Best-guess EFC starting point for the next power-on, in DAC counts.
 // Seeding close to the true on-frequency value avoids the multi-hour pull-in
@@ -69,10 +70,7 @@ struct ControlState {
     double ticValueCorrectionOld        = 0.0;
     double ticValueCorrectionOffset     = 0.0; // linearized value at ticOffset (zero reference)
     double ticCorrectedNetValue         = 0.0; // ticValueCorrection - ticValueCorrectionOffset
-    double ticCorrectedNetValueFiltered = 0.0;
-    double ticFrequencyError            = 0.0;
-    bool ticFilterSeeded                = false; // true after the EMA has been seeded with the first real measurement
-    int32_t ticFilterConst              = 16;
+    int32_t ticFilterConst              = 16; // s — FLL settle / lock qualification time and coarse-counter EMA constant
     double ticDelta                     = 0.0;
 
     // --- PI loop state ---
@@ -80,44 +78,35 @@ struct ControlState {
     double iRemainder   = 0.0; // fractional carry-forward to avoid truncation drift
     int32_t timeConst   = 32; // loop time constant in seconds
     double gain         = 12.0; // DAC counts per linearised TIC count (EFC sensitivity)
-    double damping      = 3.0; // P/I ratio — higher = more damped, slower pull-in
+    double damping      = 3.0; // PLL damping: ζ ≈ damping/2 when gain ≈ 1/EFC sensitivity
     double pTerm        = 0.0; // proportional term (DAC counts)
+
+    // --- Phase tracking (FLL pull-in / PLL with unwrapped phase) ---
+    double timerCounterErrorFiltered   = 0.0;   // EMA of sanity-limited timerCounterError (alias resolver)
+    bool timerCounterErrorFilterSeeded = false;
+    double ticDeltaUnwrapped           = 0.0;   // ticDelta with sawtooth wraps removed (TIC counts/s)
+    bool ticWrapped                    = false; // true when this tick's ticDelta contained a wrap
+    double ticDeltaHistory[PTERM_SMOOTHING_SAMPLES] = {};
+    uint8_t ticDeltaHistoryIndex       = 0;
+    uint8_t ticDeltaHistoryCount       = 0;
+    double ticDeltaSmoothed            = 0.0;   // moving average of ticDeltaUnwrapped
+    double ticPhaseUnwrapped           = 0.0;   // continuous phase error (PLL input), wrapped value while in FLL
+    bool fllActive                     = true;  // true = frequency pull-in, false = phase tracking
+    int32_t fllSettleCount             = 0;     // consecutive settled ticks towards FLL→PLL hand-over
 
     // --- DAC safety limits ---
     uint16_t dacMinValue = 0;
     uint16_t dacMaxValue = DAC_MAX_VALUE;
 
-    // --- Coarse frequency trim ---
-    // A slow secondary integrator on timerCounterError that corrects residual
-    // frequency offsets the fine TIC loop cannot see (e.g. OCXO running fast/slow
-    // by a fraction of a coarse counter tick, visible as a persistent non-zero mean
-    // timerCounterError). Accumulates timerCounterError each tick and applies a
-    // tiny trim to iAccumulator every coarseTrimPeriod seconds.
-    // coarseTrimGain: DAC counts added to iAccumulator per unit of accumulated
-    // timerCounterError per coarseTrimPeriod seconds. Keep very small — this is a
-    // slow outer loop. Default 0.5 means one coarse tick of persistent error
-    // contributes 0.5 DAC counts per trim period.
-    double coarseErrorAccumulator = 0.0; // running sum of timerCounterError
-    double coarseTrimGain         = 0.5; // DAC counts per accumulated coarse count per period
-    int32_t coarseTrimPeriod      = 64; // seconds between coarse trim steps (must be > timeConst)
-    double lastCoarseTrim         = 0.0; // most recent coarse trim applied (logged each PPS; 0 on non-trim ticks)
-    // When a coarse trim fires to pull the accumulator away from a rail, the I-term
-    // is suppressed for coarseTrimPeriod ticks so the trim has a full period to work
-    // uncontested before the I-term can drain it back.  Counts down each tick.
-    int32_t iTermSuppressCount = 0;
-
     // --- PPS Locked ---
     bool ppsLocked       = false;
-    int32_t ppsLockCount = 0; // consecutive seconds within LOCK_THRESHOLD; lock declared at 2 × ticFilterConst
+    int32_t ppsLockCount = 0; // consecutive PLL seconds with |ticPhaseUnwrapped| < LOCK_THRESHOLD; lock at ticFilterConst
 
     double ticOffset = 460.0; // expected centre of TIC range (counts)
                               // Set to the midpoint of the actual hardware TIC sawtooth range.
-                              // With C0G cap and 1N4148W diode, the sawtooth spans ~TIC_MIN (12)
-                              // to ~780–815 hardware counts, giving a midpoint of ~395–413.
-                              // Using 400 centres the sawtooth mean at zero so the I-term is
-                              // unbiased during pull-in (no systematic push in the wrong direction
-                              // when the OCXO must move upward from a cold-start seed).
-                              // At lock the TIC settles to this value as the equilibrium phase offset.
+                              // With C0G cap and 1N4148W diode, the sawtooth spans ~19–898
+                              // hardware counts, giving a midpoint of ~460. The PLL settles the
+                              // TIC here, leaving maximum headroom to either side before a wrap.
     // Polynomial coefficients for TIC linearization.
     // The polynomial is evaluated on a normalised input x = (tic - TIC_MIN) / (TIC_MAX - TIC_MIN) * 1000
     // using Horner form:  x*(a1 + x*(a2 + x*a3))
@@ -161,38 +150,37 @@ constexpr int32_t MODULO         = 50000;
 constexpr double TIC_MIN = 12.0;
 constexpr double TIC_MAX = 1012.0;
 
-// Lock detection thresholds (in linearised TIC counts, same units as ticCorrectedNetValueFiltered)
-// Lock is declared after 2 × ticFilterConst consecutive seconds below LOCK_THRESHOLD.
-// Unlock occurs immediately when the filtered error exceeds UNLOCK_THRESHOLD (hysteresis).
-constexpr double LOCK_THRESHOLD   = 80.0;  // filtered phase error must stay within 80 counts to declare lock
-constexpr double UNLOCK_THRESHOLD = 200.0; // filtered phase error must exceed 200 counts to declare unlock
+// Lock detection thresholds (linearised TIC counts, applied to ticPhaseUnwrapped).
+// Lock requires PLL mode and ticFilterConst consecutive seconds below LOCK_THRESHOLD.
+// Unlock occurs immediately when |phase| exceeds UNLOCK_THRESHOLD, or on FLL fallback.
+constexpr double LOCK_THRESHOLD   = 80.0;
+constexpr double UNLOCK_THRESHOLD = 200.0;
 
+// --- FLL / PLL phase tracking ---
+// Measured TIC sawtooth span (linearised counts) with the 1N4148W diode:
+// 898 ± 14 (2026-12-18 run2), 891 ± 8 (run3). A wrap shifts ticDelta by this amount.
+constexpr double TIC_WRAP_SPAN = 895.0;
+// Linearised TIC counts per TCA0 count, measured as slope(ticDelta)/mean(timerCounterError)
+// = 178.8 (corr 0.996, 2026-12-18 run3). Used to resolve TIC aliasing during pull-in.
+constexpr double TIC_COUNTS_PER_TIMER_COUNT = 178.8;
+// FLL→PLL hand-over: |smoothed slope| must stay below this (TIC counts/s) for
+// ticFilterConst consecutive wrap-free seconds.
+constexpr double FLL_EXIT_SLOPE = 20.0;
+// PLL→FLL fallback when |smoothed slope| exceeds this (TIC counts/s).
+constexpr double FLL_ENTER_SLOPE = 50.0;
+// PLL→FLL fallback when the unwrapped phase drifts beyond this (two sawtooth spans).
+constexpr double PHASE_UNWRAP_LIMIT = 2.0 * TIC_WRAP_SPAN;
+// FLL integrator time constant (s): iAccumulator += gain × slope / FLL_TIME_CONST.
+constexpr double FLL_TIME_CONST = 16.0;
 
-// TIC wrap detection threshold (linearised counts).
-// A TIC sawtooth wrap produces |ticDelta| ≈ TIC_LINEARISED_RANGE (0–1000 counts),
-// jumping from near-max to near-min or vice versa in one tick.
-// A real ramp gradient is at most ~200 counts/tick (≈200 ppb drift).
-// Any |ticDelta| above this threshold is unambiguously a wrap event, not a real
-// frequency signal, and the P-term must be zeroed for that tick.
-// Chosen conservatively below the minimum possible wrap magnitude (~488 counts
-// for a wrap from just above TIC_MIN back to just above zero) and well above the
-// maximum real ramp step (~200 counts/tick at 200 ppb drift).
-constexpr double TIC_WRAP_THRESHOLD = 400.0;
-
-// Maximum P-term contribution in DAC counts per tick (applied after wrap suppression).
-// On non-wrap ticks, ticDelta is the ramp slope (real frequency signal).
-// The clamp is a safety net for large-but-not-wrap excursions (e.g. GPS jitter spikes).
-// With ticDelta as the P-term source:
-//   - Ramp slope at ~170 counts/s × gain 12 = ~2040 counts → real signal
-//   - GPS jitter spike of ±5 counts → ±60 counts → well within clamp
-// 2000 is the right ceiling; wrap events are now suppressed before reaching here.
+// Maximum P-term contribution in DAC counts per tick, in both FLL and PLL mode.
+// Safety net only — in normal operation the P-term stays well inside this.
 constexpr double PTERM_MAX_COUNTS = 2000.0;
 
-// Maximum plausible timerCounterError magnitude for coarse accumulator input.
+// Maximum plausible timerCounterError magnitude for the alias-resolver EMA.
 // Normal operation: ±1–5 counts (±200–1000 ns/s).
-// Values beyond this are hardware glitches (e.g. spurious overflow-counter
-// increments from a noisy PPS edge) and must not be accumulated — one poisoned
-// tick multiplied by coarseTrimGain and applied 64 s later would crash the DAC.
+// Values beyond this are glitches (GPS PPS gaps/jumps, spurious overflow counts)
+// and are ignored — one poisoned tick would bias the EMA and mis-resolve wraps.
 // 50 counts = 10 µs/s = 10 ppm — impossibly large for a disciplined OCXO;
 // anything beyond this is unambiguously a glitch.
 constexpr int32_t COARSE_ERROR_SANITY_LIMIT = 50;

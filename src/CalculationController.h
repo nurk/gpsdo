@@ -34,8 +34,9 @@ private:
     void timeKeeping(unsigned long lastOverflow);
     void timerCounterNormalization(int32_t localTimerCounter, unsigned long lastOverflow);
     void ticLinearization(int32_t localTicValue);
-    void ticPreFilter();
     void computeFrequencyError();
+    void phaseTracking(OpMode mode);
+    void bumplessTransfer(double oldPTerm, double newPTerm);
     void piLoop(OpMode mode);
     void lockDetection(OpMode mode);
     void updateSnapshots(int32_t localTimerCounter);

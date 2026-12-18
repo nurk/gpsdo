@@ -180,14 +180,14 @@ void LcdController::drawPageTwo() const {
     snprintf(line, sizeof(line), "TIC Raw:%12d", calculationController_.state().ticValue);
     lcd_.print(line);
 
-    // Row 1: "TIC filt:" (9) + value right-aligned in 11 = 20
+    // Row 1: "TIC phase:" (10) + value right-aligned in 10 = 20
     lcd_.setCursor(0, 1);
-    snprintf(line, sizeof(line), "TIC filt:%11.3f", calculationController_.state().ticCorrectedNetValueFiltered);
+    snprintf(line, sizeof(line), "TIC phase:%10.1f", calculationController_.state().ticPhaseUnwrapped);
     lcd_.print(line);
 
-    // Row 2: "TIC err:" (8) + value right-aligned in 12 = 20
+    // Row 2: "TIC slope:" (10) + value right-aligned in 10 = 20
     lcd_.setCursor(0, 2);
-    snprintf(line, sizeof(line), "TIC err:%12.3f", calculationController_.state().ticFrequencyError);
+    snprintf(line, sizeof(line), "TIC slope:%10.1f", calculationController_.state().ticDeltaSmoothed);
     lcd_.print(line);
 
     // Row 3: "Ctr err:" (8) + value right-aligned in 12 = 20
@@ -215,9 +215,9 @@ void LcdController::drawPageThree() const {
     snprintf(line, sizeof(line), "P Term:%13.3f", calculationController_.state().pTerm);
     lcd_.print(line);
 
-    // Row 3: "Crs Acc:" (8) + value right-aligned in 12 = 20
+    // Row 3: "Loop:" (5) + mode right-aligned in 15 = 20
     lcd_.setCursor(0, 3);
-    snprintf(line, sizeof(line), "Crs Acc:%12.3f", calculationController_.state().coarseErrorAccumulator);
+    snprintf(line, sizeof(line), "Loop:%15s", calculationController_.state().fllActive ? "FLL" : "PLL");
     lcd_.print(line);
 }
 
