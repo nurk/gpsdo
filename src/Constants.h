@@ -10,21 +10,13 @@ enum OpMode {
     WARMUP
 };
 
-constexpr uint16_t DAC_MAX_VALUE       = 65535;
-constexpr float DAC_VREF               = 5.0f; // REF5050 voltage reference for the DAC (V)
-constexpr float ADC_VREF               = 1.1f; // ATmega4808 internal reference for the TIC ADC (V)
-constexpr uint16_t WARMUP_TIME_DEFAULT = 600; // seconds
+constexpr uint16_t DAC_MAX_VALUE          = 65535;
+constexpr float DAC_VREF                  = 5.0f; // REF5050 voltage reference for the DAC (V)
+constexpr float ADC_VREF                  = 1.1f; // ATmega4808 internal reference for the TIC ADC (V)
+constexpr uint16_t WARMUP_TIME_DEFAULT    = 600; // seconds
 constexpr uint8_t PTERM_SMOOTHING_SAMPLES = 4;
 
-// Best-guess EFC starting point for the next power-on, in DAC counts.
-// Seeding close to the true on-frequency value avoids the multi-hour pull-in
-// from mid-scale (32767) seen when the OCXO EFC setpoint is far from 2.5 V.
-// Update this after each long settled run — use the iAccumulator value once
-// the loop has been locked and stable for >1 hour (read from the log).
-// Observed settled values (open-air, ~30.6 °C OCXO):
-//   run9:  22787  (1.739 V)
-//   run10: ~22980  (1.754 V)  — settled after 4356 s in RUN, 3592 s continuously locked
-constexpr uint16_t DAC_INITIAL_VALUE = 22880; // midpoint of run9/run10 settled values
+constexpr uint16_t DAC_INITIAL_VALUE = 26000;
 
 struct GpsData {
     bool isPositionValid = false;
@@ -64,14 +56,14 @@ struct ControlState {
     int32_t missedPpsCounter   = 0;
     int32_t timeSinceMissedPps = 0;
 
-    int32_t ticValue                    = 0;
-    int32_t ticValueOld                 = 0;
-    double ticValueCorrection           = 0.0; // linearized tic (raw)
-    double ticValueCorrectionOld        = 0.0;
-    double ticValueCorrectionOffset     = 0.0; // linearized value at ticOffset (zero reference)
-    double ticCorrectedNetValue         = 0.0; // ticValueCorrection - ticValueCorrectionOffset
-    int32_t ticFilterConst              = 16; // s — FLL settle / lock qualification time and coarse-counter EMA constant
-    double ticDelta                     = 0.0;
+    int32_t ticValue                = 0;
+    int32_t ticValueOld             = 0;
+    double ticValueCorrection       = 0.0; // linearized tic (raw)
+    double ticValueCorrectionOld    = 0.0;
+    double ticValueCorrectionOffset = 0.0; // linearized value at ticOffset (zero reference)
+    double ticCorrectedNetValue     = 0.0; // ticValueCorrection - ticValueCorrectionOffset
+    int32_t ticFilterConst          = 16; // s — FLL settle / lock qualification time and coarse-counter EMA constant
+    double ticDelta                 = 0.0;
 
     // --- PI loop state ---
     double iAccumulator = DAC_INITIAL_VALUE; // integrator state (DAC counts); seeded from DAC_INITIAL_VALUE
@@ -82,17 +74,17 @@ struct ControlState {
     double pTerm        = 0.0; // proportional term (DAC counts)
 
     // --- Phase tracking (FLL pull-in / PLL with unwrapped phase) ---
-    double timerCounterErrorFiltered   = 0.0;   // EMA of sanity-limited timerCounterError (alias resolver)
+    double timerCounterErrorFiltered = 0.0; // EMA of sanity-limited timerCounterError (alias resolver)
     bool timerCounterErrorFilterSeeded = false;
-    double ticDeltaUnwrapped           = 0.0;   // ticDelta with sawtooth wraps removed (TIC counts/s)
-    bool ticWrapped                    = false; // true when this tick's ticDelta contained a wrap
+    double ticDeltaUnwrapped = 0.0; // ticDelta with sawtooth wraps removed (TIC counts/s)
+    bool ticWrapped = false; // true when this tick's ticDelta contained a wrap
     double ticDeltaHistory[PTERM_SMOOTHING_SAMPLES] = {};
-    uint8_t ticDeltaHistoryIndex       = 0;
-    uint8_t ticDeltaHistoryCount       = 0;
-    double ticDeltaSmoothed            = 0.0;   // moving average of ticDeltaUnwrapped
-    double ticPhaseUnwrapped           = 0.0;   // continuous phase error (PLL input), wrapped value while in FLL
-    bool fllActive                     = true;  // true = frequency pull-in, false = phase tracking
-    int32_t fllSettleCount             = 0;     // consecutive settled ticks towards FLL→PLL hand-over
+    uint8_t ticDeltaHistoryIndex = 0;
+    uint8_t ticDeltaHistoryCount = 0;
+    double ticDeltaSmoothed = 0.0; // moving average of ticDeltaUnwrapped
+    double ticPhaseUnwrapped = 0.0; // continuous phase error (PLL input), wrapped value while in FLL
+    bool fllActive = true; // true = frequency pull-in, false = phase tracking
+    int32_t fllSettleCount = 0; // consecutive settled ticks towards FLL→PLL hand-over
 
     // --- DAC safety limits ---
     uint16_t dacMinValue = 0;
@@ -100,13 +92,14 @@ struct ControlState {
 
     // --- PPS Locked ---
     bool ppsLocked       = false;
-    int32_t ppsLockCount = 0; // consecutive PLL seconds with |ticPhaseUnwrapped| < LOCK_THRESHOLD; lock at ticFilterConst
+    int32_t ppsLockCount = 0;
+    // consecutive PLL seconds with |ticPhaseUnwrapped| < LOCK_THRESHOLD; lock at ticFilterConst
 
-    double ticOffset = 460.0; // expected centre of TIC range (counts)
-                              // Set to the midpoint of the actual hardware TIC sawtooth range.
-                              // With C0G cap and 1N4148W diode, the sawtooth spans ~19–898
-                              // hardware counts, giving a midpoint of ~460. The PLL settles the
-                              // TIC here, leaving maximum headroom to either side before a wrap.
+    double ticOffset     = 460.0; // expected centre of TIC range (counts)
+    // Set to the midpoint of the actual hardware TIC sawtooth range.
+    // With C0G cap and 1N4148W diode, the sawtooth spans ~19–898
+    // hardware counts, giving a midpoint of ~460. The PLL settles the
+    // TIC here, leaving maximum headroom to either side before a wrap.
     // Polynomial coefficients for TIC linearization.
     // The polynomial is evaluated on a normalised input x = (tic - TIC_MIN) / (TIC_MAX - TIC_MIN) * 1000
     // using Horner form:  x*(a1 + x*(a2 + x*a3))
@@ -159,19 +152,19 @@ constexpr double UNLOCK_THRESHOLD = 200.0;
 // --- FLL / PLL phase tracking ---
 // Measured TIC sawtooth span (linearised counts) with the 1N4148W diode:
 // 898 ± 14 (2026-12-18 run2), 891 ± 8 (run3). A wrap shifts ticDelta by this amount.
-constexpr double TIC_WRAP_SPAN = 895.0;
+constexpr double TIC_WRAP_SPAN              = 895.0;
 // Linearised TIC counts per TCA0 count, measured as slope(ticDelta)/mean(timerCounterError)
 // = 178.8 (corr 0.996, 2026-12-18 run3). Used to resolve TIC aliasing during pull-in.
 constexpr double TIC_COUNTS_PER_TIMER_COUNT = 178.8;
 // FLL→PLL hand-over: |smoothed slope| must stay below this (TIC counts/s) for
 // ticFilterConst consecutive wrap-free seconds.
-constexpr double FLL_EXIT_SLOPE = 20.0;
+constexpr double FLL_EXIT_SLOPE             = 20.0;
 // PLL→FLL fallback when |smoothed slope| exceeds this (TIC counts/s).
-constexpr double FLL_ENTER_SLOPE = 50.0;
+constexpr double FLL_ENTER_SLOPE            = 50.0;
 // PLL→FLL fallback when the unwrapped phase drifts beyond this (two sawtooth spans).
-constexpr double PHASE_UNWRAP_LIMIT = 2.0 * TIC_WRAP_SPAN;
+constexpr double PHASE_UNWRAP_LIMIT         = 2.0 * TIC_WRAP_SPAN;
 // FLL integrator time constant (s): iAccumulator += gain × slope / FLL_TIME_CONST.
-constexpr double FLL_TIME_CONST = 16.0;
+constexpr double FLL_TIME_CONST             = 16.0;
 
 // Maximum P-term contribution in DAC counts per tick, in both FLL and PLL mode.
 // Safety net only — in normal operation the P-term stays well inside this.
