@@ -110,7 +110,7 @@ struct ControlState {
     bool ppsLocked       = false;
     int32_t ppsLockCount = 0; // consecutive seconds within LOCK_THRESHOLD; lock declared at 2 × ticFilterConst
 
-    double ticOffset = 400.0; // expected centre of TIC range (counts)
+    double ticOffset = 460.0; // expected centre of TIC range (counts)
                               // Set to the midpoint of the actual hardware TIC sawtooth range.
                               // With C0G cap and 1N4148W diode, the sawtooth spans ~TIC_MIN (12)
                               // to ~780–815 hardware counts, giving a midpoint of ~395–413.

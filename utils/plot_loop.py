@@ -22,6 +22,8 @@ python3 utils/plot_loop.py logs/2026-03-14-run10.log
 # Save a PNG next to the log file
 python3 utils/plot_loop.py logs/2026-03-14-run10.log --save
 
+.venv/bin/python3 utils/plot_loop.py logs/2026-12-18-1n4148-run1.log
+
 """
 
 import sys
